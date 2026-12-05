@@ -1,7 +1,16 @@
 google-genai>=1.20
-yt-dlp>=2025.1.1
+# [default] adds yt-dlp-ejs, which solves YouTube's player challenge (without
+# it YouTube only offers ~360p). It needs a JavaScript runtime: Deno >= 2.3 (below,
+# works on Streamlit Cloud with no system packages) or Node >= 22.
+yt-dlp[default]>=2025.11.12
+deno>=2.3
 streamlit>=1.37
 python-dotenv>=1.0
 pydantic>=2.6
 # Bundled ffmpeg binary, used only when ffmpeg is not already on PATH.
 imageio-ffmpeg>=0.5
+# Free Microsoft Edge text-to-speech for Summarise to Short. 7.3.1+ is required:
+# older releases send an outdated Edge version and get HTTP 403 (checked Nov 2026).
+edge-tts>=7.3.1
+# Upscale to 1080: runs the Real-ESRGAN model in models/ on the CPU (free, ~15 MB, no PyTorch).
+onnxruntime>=1.20

@@ -3,8 +3,9 @@ recreate_image.py
 =================
 Analyses an Instagram image post (or any static image URL) with Gemini Vision
 and produces copy-paste prompts for:
-  - Image generation  (Nano Banana / Nano Banana Pro / FLUX / Midjourney / SD)
-  - Text overlay recreation in Canva / CapCut
+  - Image generation  (Nano Banana / Nano Banana Pro / FLUX / Midjourney / SD),
+    with any text in the image written into the prompt itself (exact wording,
+    position, font, colour) -- no separate overlay step
   - Audio recommendation  (search term for Instagram audio library)
   - YouTube + Instagram social metadata
 
@@ -19,18 +20,24 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
 # ── Shared utilities from recreate_video ────────────────────────────────────
 from recreate_video import (
     CONFIG,
+    content_texts,
+    TIMEOUT_IMAGE_SECONDS,
+    TIMEOUT_TEXT_SECONDS,
+    gemini_http_options,
     SUPPORTED_VIDEO_SUFFIXES,
     SocialMetadata,
     _noop_notify,
@@ -40,8 +47,13 @@ from recreate_video import (
     call_gemini,
     closest_aspect_ratio,
     ffmpeg_exe,
-    generate_social_metadata as _generate_social_metadata_for_video,
+    generate_metadata,
     get_client,
+    host_is,
+    js_runtimes,
+    safe_get,
+    render_social,
+    render_trending_audio,
     render_social_metadata,
     validate_public_video_url,
     URLVideoError,
@@ -54,6 +66,7 @@ from recreate_video import (
 )
 
 logger = logging.getLogger(__name__)
+_LOADED_MTIME = Path(__file__).stat().st_mtime  # see recreate_video.drop_stale_app_modules
 Notify = Callable[[str], None]
 
 SUPPORTED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
@@ -69,17 +82,12 @@ class TextOverlay(BaseModel):
         description="Where on the image: 'top-center', 'center', 'bottom-center', 'top-left', etc."
     )
     style: str = Field(
-        description="Font style description: e.g. 'bold white sans-serif with black drop shadow', "
-                    "'handwritten yellow', 'neon pink outlined'."
+        description="Font, weight, colour, size relative to the image and effects: e.g. 'large bold white "
+                    "sans-serif with black drop shadow', 'small handwritten yellow', 'neon pink outlined'."
     )
     purpose: str = Field(
         description="Role of this text: 'meme caption', 'quote', 'call-to-action', 'title', "
                     "'watermark', 'hashtag overlay', 'information'."
-    )
-    canva_instruction: str = Field(
-        description="One-line Canva/CapCut instruction to recreate this text overlay. "
-                    "E.g. 'Add a white bold heading text box at the top, font size 80, "
-                    "with black drop shadow, no background fill.'"
     )
 
 
@@ -135,6 +143,33 @@ class ImageAnalysis(BaseModel):
     suggested_audio: SuggestedAudio = Field(
         description="Best audio recommendation for posting this as an Instagram Reel."
     )
+    # Defaults keep analyses cached before these fields existed loadable;
+    # _StrictImageAnalysis makes Gemini fill them.
+    text_meaning: str = Field(
+        default="",
+        description="In English: what the text in the image says and what its joke, point or message is, "
+                    "together with the picture. '' if there is no text.")
+    text_language: str = Field(
+        default="",
+        description="Language of the main text as an English name, e.g. 'Telugu', 'English'; '' if no text.")
+    meme_format: str = Field(
+        default="",
+        description="The meme template, format or trend this follows, if any (e.g. 'Drake hotline bling', "
+                    "'expectation vs reality', 'POV'); '' if none.")
+    audience_language: str = Field(
+        default="",
+        description="Language of the people this post is for, as an English name, from its text, script, "
+                    "people, place, food or culture (e.g. a Telugu movie meme or Hyderabadi biryani -> "
+                    "'Telugu'); 'English' if it is global.")
+
+
+class _StrictImageAnalysis(ImageAnalysis):
+    """The schema Gemini must fill: the text fields are required for it."""
+
+    text_meaning: str = Field(description=ImageAnalysis.model_fields["text_meaning"].description)
+    text_language: str = Field(description=ImageAnalysis.model_fields["text_language"].description)
+    meme_format: str = Field(description=ImageAnalysis.model_fields["meme_format"].description)
+    audience_language: str = Field(description=ImageAnalysis.model_fields["audience_language"].description)
 
 
 class ImageRecreationPlan(BaseModel):
@@ -144,46 +179,28 @@ class ImageRecreationPlan(BaseModel):
     # Image generation prompts
     nano_banana_prompt: str = Field(
         description=(
-            "Image generation prompt optimised for Nano Banana / Nano Banana Pro. "
-            "Highly detailed, includes: subject, setting, lighting, composition, color palette, "
-            "camera angle, lens, mood. Starts with the most important elements. "
-            "Example style: 'portrait of a young woman, golden hour backlight, "
-            "shallow depth of field, warm earth tones, rule of thirds, "
-            "shot on 85mm f/1.4, photorealistic, cinematic'."
+            "One complete prompt for Nano Banana / Nano Banana Pro: subject, setting, lighting, "
+            "composition, colour palette, camera angle, lens, mood -- AND every piece of text in the "
+            "image, quoted exactly, with its position, font, weight, colour and size, e.g. "
+            "'a bold white sans-serif headline across the top reading \"START TODAY\"'."
         )
     )
     flux_midjourney_prompt: str = Field(
         description=(
-            "Prompt for FLUX / Midjourney / Leonardo. Same content as nano_banana_prompt "
-            "but with Midjourney-style suffixes: '--ar 9:16 --q 2 --style raw'. "
-            "Include the aspect ratio flag appropriate for the post."
+            "Prompt for FLUX / Midjourney / Leonardo: same content including the quoted text, ending "
+            "with '--ar <ratio> --q 2 --style raw'."
         )
     )
     stable_diffusion_prompt: str = Field(
         description=(
-            "Prompt for Stable Diffusion / ComfyUI / A1111. "
-            "Comma-separated token style. Include quality boosters: "
-            "'masterpiece, best quality, ultra-detailed, photorealistic, 8k'."
+            "Prompt for Stable Diffusion / ComfyUI / A1111. Comma-separated tokens, including the "
+            "quoted text, plus 'masterpiece, best quality, ultra-detailed'."
         )
     )
     negative_prompt: str = Field(
         description=(
-            "Negative prompt for SD / ComfyUI. Token-style. "
-            "Include: 'blurry, low quality, watermark, text, logo, ugly, deformed, "
-            "extra limbs, bad anatomy, nsfw'."
-        )
-    )
-
-    # Text overlay recreation
-    text_overlays: list[TextOverlay] = Field(
-        description="Recreated text overlays matching the original. "
-                    "Must match original if has_text=True. Empty list if no text."
-    )
-    canva_workflow: str = Field(
-        description=(
-            "Step-by-step Canva or CapCut workflow to add all text overlays. "
-            "Written as numbered steps. Include: canvas size, background, "
-            "font choices, colors, positions, effects."
+            "Negative prompt for SD / ComfyUI, token style: 'blurry, low quality, watermark, logo, ugly, "
+            "deformed, extra limbs, bad anatomy, nsfw' -- plus 'text' only when the image has no text."
         )
     )
 
@@ -209,6 +226,32 @@ class DownloadedMedia:
     source_url: str
     extractor: str
     media_type: Literal["image", "video"]
+
+
+IMAGE_CONTENT_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif",
+                       "image/heic": ".heic", "image/heif": ".heif"}
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "image/avif,image/webp,image/png,image/*;q=0.9,*/*;q=0.8",
+}
+
+
+def download_direct_image(url: str, destination: Path) -> DownloadedMedia | None:
+    """Fetches a link that serves an image file itself (any host, with or
+    without an image extension). Returns None when the link is a web page
+    instead, so the caller can hand it to yt-dlp."""
+    fetched = safe_get(url, max_bytes=CONFIG.max_download_mb * 1024 * 1024, timeout=30, headers=BROWSER_HEADERS)
+    content_type = (fetched.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if not content_type.startswith("image/"):
+        return None
+    suffix = IMAGE_CONTENT_TYPES.get(content_type) or Path(urlsplit(fetched.url).path).suffix.lower() or ".jpg"
+    destination.mkdir(parents=True, exist_ok=True)
+    path = destination / f"source{suffix}"
+    path.write_bytes(fetched.content)
+    name = Path(urlsplit(fetched.url).path).name or "Image"
+    logger.info(f"[IMAGE] direct download {name} ({len(fetched.content) / 1024:.0f} KB, {content_type})")
+    return DownloadedMedia(path=path, title=name, source_url=fetched.url, extractor="direct", media_type="image")
 
 
 def download_media(url: str, destination: Path, notify: Notify = _noop_notify) -> DownloadedMedia:
@@ -244,12 +287,7 @@ def download_media(url: str, destination: Path, notify: Notify = _noop_notify) -
         "retries": 2,
         "logger": _YtdlpLogger(),
         "ffmpeg_location": ffmpeg_exe(),
-        "js_runtimes": {"node": {}},
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "web"],
-            }
-        },
+        "js_runtimes": js_runtimes(),
     }
     if CONFIG.cookies_file:
         options["cookiefile"] = CONFIG.cookies_file
@@ -320,15 +358,22 @@ def _analysis_prompt_image() -> str:
         "=== TEXT EXTRACTION (critical) ===\n"
         "- Read EVERY piece of text visible in the image, verbatim.\n"
         "- For each text: record exact wording, position, font style/colour.\n"
-        "- Set has_text=true if ANY text is visible, even small.\n\n"
+        "- Set has_text=true if ANY text is visible, even small.\n"
+        "- On memes, quotes and captioned posts the text IS the content: in text_meaning, explain in English "
+        "what it says and what the joke or point is together with the picture. Give text_language, and "
+        "meme_format if it follows a known template or trend.\n"
+        "- Mark watermarks, @handles and platform buttons with purpose 'watermark'.\n\n"
 
         "=== VISUAL ANALYSIS ===\n"
         "- Describe subject, composition, colour palette, lighting, background precisely.\n"
         "- Identify the content_type (quote_card, meme, aesthetic, etc.).\n\n"
 
         "=== AUDIO RECOMMENDATION ===\n"
-        "- Suggest the BEST real, known song to use as audio when posting as an Instagram Reel.\n"
-        "- The track must match the mood, energy, and content type exactly.\n"
+        "- Suggest the BEST real, widely used song or sound to use as audio when posting as an Instagram Reel.\n"
+        "- It must fit what the image and its text are about (the joke, topic, mood and energy), not just be "
+        "popular. For a meme, use the sound that goes with its format if there is one.\n"
+        "- Pick a popular song in the audience's language (audience_language); English only when the post is "
+        "global.\n"
         "- Provide an alternative in case the primary is unavailable.\n"
         "- Give the exact Instagram audio search query for each.\n\n"
 
@@ -338,15 +383,59 @@ def _analysis_prompt_image() -> str:
     )
 
 
+def _valid_aspect(value: str) -> str:
+    """'W:H' snapped to the nearest ratio image generators accept; '1:1' if unreadable."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)\s*", value or "")
+    if not match or float(match.group(2)) == 0:
+        return "1:1"
+    return closest_aspect_ratio(float(match.group(1)), float(match.group(2)))
+
+
+def _with_aspect_flag(prompt: str, aspect: str) -> str:
+    """Exactly one correct Midjourney '--ar', whatever Gemini wrote."""
+    cleaned = re.sub(r"\s*--(?:ar|aspect)\s+\S+", "", prompt).rstrip()
+    return f"{cleaned} --ar {aspect}"
+
+
+def _source_texts(analysis: ImageAnalysis) -> list[TextOverlay]:
+    return [overlay for overlay in analysis.text_overlays if overlay.text.strip()]
+
+
+def _normalise(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _with_texts(prompt: str, texts: list[TextOverlay]) -> str:
+    """Every source text in the prompt, word for word. Any that Gemini left
+    out is added as a sentence -- before Midjourney's '--' flags if present."""
+    missing = [t for t in texts if _normalise(t.text) not in _normalise(prompt)]
+    if not missing:
+        return prompt
+    addition = " ".join(f'The image shows the text "{t.text.strip()}" ({t.style.strip()}, {t.position.strip()}).'
+                        for t in missing)
+    head, flags = (prompt.split(" --", 1) + [""])[:2] if " --" in prompt else (prompt, "")
+    return f"{head.rstrip().rstrip('.')}. {addition}" + (f" --{flags}" if flags else "")
+
+
+_TEXT_NEGATIVES = {"text", "words", "letters", "lettering", "typography", "caption", "captions", "font", "fonts"}
+
+
+def _negative_for(negative: str, has_text: bool) -> str:
+    """The image's own text must not be in the negative prompt."""
+    if not has_text:
+        return negative
+    return ", ".join(token.strip() for token in negative.split(",")
+                     if token.strip() and token.strip().lower() not in _TEXT_NEGATIVES)
+
+
 def _plan_prompt_image(analysis: ImageAnalysis) -> str:
+    aspect = _valid_aspect(analysis.aspect_ratio)
+    texts = _source_texts(analysis)
     overlays_desc = ""
-    if analysis.has_text and analysis.text_overlays:
-        overlay_lines = []
-        for i, ov in enumerate(analysis.text_overlays, 1):
-            overlay_lines.append(
-                f"  [{i}] Text: '{ov.text}' | Position: {ov.position} | Style: {ov.style}"
-            )
-        overlays_desc = "ORIGINAL TEXT OVERLAYS (must be preserved):\n" + "\n".join(overlay_lines) + "\n\n"
+    if texts:
+        overlay_lines = [f"  [{i}] \"{ov.text}\" | position: {ov.position} | style: {ov.style}"
+                         for i, ov in enumerate(texts, 1)]
+        overlays_desc = "TEXT IN THE IMAGE (must appear in the prompts, word for word):\n" + "\n".join(overlay_lines) + "\n\n"
 
     return (
         f"You are a viral content recreation expert specialising in Instagram image posts.\n"
@@ -361,27 +450,35 @@ def _plan_prompt_image(analysis: ImageAnalysis) -> str:
         f"Lighting: {analysis.lighting}\n"
         f"Background: {analysis.background}\n"
         f"Mood: {analysis.mood}\n"
-        f"Aspect ratio: {analysis.aspect_ratio}\n"
+        f"Aspect ratio: {aspect}\n"
         f"Hook: {analysis.hook}\n"
         f"Why it works: {analysis.why_it_works}\n\n"
 
         f"{overlays_desc}"
 
         "=== IMAGE GENERATION RULES ===\n"
-        "- nano_banana_prompt: natural language, most important elements first, very detailed.\n"
-        "- flux_midjourney_prompt: same content + append '--ar {aspect} --q 2 --style raw'.\n"
+        "- nano_banana_prompt: ONE complete prompt in natural language, most important elements first, very "
+        "detailed. The image generator makes the whole image including its text -- there is no separate "
+        "text or design step.\n"
+        f"- flux_midjourney_prompt: same content + append '--ar {aspect} --q 2 --style raw'.\n"
         "- stable_diffusion_prompt: comma-separated tokens, include 'masterpiece, best quality'.\n"
-        "- negative_prompt: always include 'blurry, low quality, watermark, text, ugly, deformed'.\n\n"
-
-        "=== TEXT OVERLAY RULES ===\n"
-        "- If has_text=True: text_overlays MUST recreate all original text exactly.\n"
-        "- Each overlay needs: text, position, style, purpose, canva_instruction.\n"
-        "- canva_workflow: numbered steps to recreate all overlays in Canva/CapCut.\n"
-        "- If has_text=False: text_overlays=[]. canva_workflow='No text overlays needed.'.\n\n"
-
-        "=== AVOID RULES ===\n"
-        "- Include specific avoid items: wrong color palette, style drift, unwanted text\n"
-        "  (if original has no text, note 'no text overlays — pure visual image').\n"
+        + (
+            "- negative_prompt: 'blurry, low quality, watermark, logo, ugly, deformed' -- NOT 'text' (the "
+            "image has text).\n\n"
+            "=== TEXT RULES ===\n"
+            "- Write every text above into nano_banana_prompt, flux_midjourney_prompt and "
+            "stable_diffusion_prompt, inside double quotes, exactly as written (same language and script, "
+            "same spelling and capitals), each with its position, font, weight, colour, size and effects. "
+            "Example: 'a bold white sans-serif headline across the top reading \"START TODAY\", with a soft "
+            "black drop shadow'.\n"
+            "- Add no other text.\n\n"
+            if texts else
+            "- negative_prompt: 'blurry, low quality, watermark, text, logo, ugly, deformed'.\n"
+            "- The image has no text: the prompts must not ask for any.\n\n"
+        )
+        + "=== AVOID RULES ===\n"
+        "- Include specific avoid items: wrong colour palette, style drift, wrong composition"
+        + (", misspelt or missing text.\n" if texts else ", any text or lettering.\n")
     )
 
 
@@ -390,30 +487,31 @@ def analyze_image(path: Path, notify: Notify = _noop_notify) -> ImageAnalysis:
     from google.genai import types as genai_types
 
     notify("Analysing image with Gemini Vision...")
-    client = get_client()
     image_bytes = path.read_bytes()
     suffix = path.suffix.lower().lstrip(".")
     mime_map = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
-                "webp": "image/webp", "gif": "image/gif"}
+                "webp": "image/webp", "gif": "image/gif", "heic": "image/heic", "heif": "image/heif"}
     mime = mime_map.get(suffix, "image/jpeg")
 
     def run(model: str) -> ImageAnalysis:
-        response = client.models.generate_content(
+        response = get_client().models.generate_content(
             model=model,
             contents=[
                 genai_types.Part.from_bytes(data=image_bytes, mime_type=mime),
                 _analysis_prompt_image(),
             ],
             config=genai_types.GenerateContentConfig(
+                http_options=gemini_http_options(TIMEOUT_IMAGE_SECONDS),
                 response_mime_type="application/json",
-                response_schema=ImageAnalysis,
+                response_schema=_StrictImageAnalysis,
                 temperature=0.4,
                 automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(disable=True),
             ),
         )
-        return _parse_structured(response, ImageAnalysis)
+        strict = _parse_structured(response, _StrictImageAnalysis)
+        return ImageAnalysis.model_validate(strict.model_dump())
 
-    return call_gemini(run, notify, label="image-analysis")
+    return call_gemini(run, notify, task="analysis", label="image-analysis")
 
 
 def generate_image_plan(
@@ -424,14 +522,14 @@ def generate_image_plan(
     from google.genai import types as genai_types
 
     notify("Writing image recreation prompts...")
-    client = get_client()
     request = _plan_prompt_image(analysis)
 
     def run(model: str) -> ImageRecreationPlan:
-        response = client.models.generate_content(
+        response = get_client().models.generate_content(
             model=model,
             contents=[request],
             config=genai_types.GenerateContentConfig(
+                http_options=gemini_http_options(TIMEOUT_TEXT_SECONDS),
                 response_mime_type="application/json",
                 response_schema=ImageRecreationPlan,
                 temperature=0.7,
@@ -440,7 +538,23 @@ def generate_image_plan(
         )
         return _parse_structured(response, ImageRecreationPlan)
 
-    return call_gemini(run, notify, label="image-plan")
+    plan = call_gemini(run, notify, task="text", label="image-plan")
+    return finalise_image_plan(plan, analysis)
+
+
+def finalise_image_plan(plan: ImageRecreationPlan, analysis: ImageAnalysis) -> ImageRecreationPlan:
+    """Fixes what Gemini may get wrong: the Midjourney --ar flag, every
+    source text present word for word, and no 'text' in the negative prompt
+    of an image that has text."""
+    aspect = _valid_aspect(analysis.aspect_ratio)
+    texts = _source_texts(analysis)
+    return plan.model_copy(update={
+        "aspect_ratio": aspect,
+        "nano_banana_prompt": _with_texts(plan.nano_banana_prompt, texts),
+        "flux_midjourney_prompt": _with_aspect_flag(_with_texts(plan.flux_midjourney_prompt, texts), aspect),
+        "stable_diffusion_prompt": _with_texts(plan.stable_diffusion_prompt, texts),
+        "negative_prompt": _negative_for(plan.negative_prompt, bool(texts)),
+    })
 
 
 def generate_social_metadata_for_image(
@@ -448,57 +562,36 @@ def generate_social_metadata_for_image(
     plan: ImageRecreationPlan,
     notify: Notify = _noop_notify,
 ) -> SocialMetadata:
-    """Generate YouTube + Instagram social metadata for the image post."""
-    from google.genai import types as genai_types
-    from recreate_video import (
-        _social_metadata_prompt as _base_social_prompt,
-        _trim_tags, _validate_instagram_hashtags,
-    )
+    """YouTube + Instagram metadata for the image post (one Gemini call,
+    written from Google Search results). The text on the image comes first:
+    on memes and quotes it is the content."""
+    context = image_metadata_context(analysis, plan)
+    return generate_metadata(context, "image", image_metadata_language(analysis), notify,
+                             audio_language=analysis.audience_language)
 
-    notify("Generating social media metadata...")
-    client = get_client()
 
-    # Build a minimal social prompt from image analysis context
-    request = (
-        "You are a viral social media growth expert.\n"
-        "Generate copy-paste ready YouTube and Instagram metadata for this image post.\n\n"
-        "=== YOUTUBE RULES ===\n"
-        "- title: under 80 chars, curiosity-gap, 1 emoji, no ALL-CAPS\n"
-        "- description: 2-3 punchy sentences, under 280 chars, keywords embedded\n"
-        "- tags: comma-separated, TOTAL under 450 chars, no # symbols\n\n"
-        "=== INSTAGRAM RULES ===\n"
-        "- caption: 3-5 words ONLY. Gen-Z funny/catchy reaction. 1-2 emojis.\n"
-        "- hashtags: 2-3 niche + #viral #reels #explorepage. Total 5-6.\n\n"
-        f"=== IMAGE CONTEXT ===\n"
-        f"Content type: {analysis.content_type}\n"
-        f"Hook: {analysis.hook}\n"
-        f"Summary: {analysis.summary}\n"
-        f"Mood: {analysis.mood}\n"
-        f"Title: {plan.title}\n"
-        f"Logline: {plan.logline}\n"
-    )
+def image_metadata_context(analysis: ImageAnalysis, plan: ImageRecreationPlan) -> str:
+    texts = content_texts([o.text for o in analysis.text_overlays
+                           if "watermark" not in o.purpose.lower() and "hashtag" not in o.purpose.lower()])
+    return "\n".join(part for part in [
+        f"Content type: {analysis.content_type} ({analysis.visual_medium})",
+        "Text on the image (the main message -- build the metadata around it): " + " | ".join(texts)
+        if texts else "",
+        f"What the text means / the joke: {analysis.text_meaning.strip()}" if texts and analysis.text_meaning else "",
+        f"Meme format / trend: {analysis.meme_format.strip()}" if analysis.meme_format.strip() else "",
+        f"Summary: {analysis.summary.strip()}",
+        f"Subject: {analysis.subject.strip()}",
+        f"Hook: {analysis.hook.strip()}",
+        f"Mood: {analysis.mood.strip()}",
+        f"Recreated post title: {plan.title}",
+        f"Logline: {plan.logline}",
+    ] if part)
 
-    def run(model: str) -> SocialMetadata:
-        response = client.models.generate_content(
-            model=model,
-            contents=[request],
-            config=genai_types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=SocialMetadata,
-                temperature=0.8,
-                automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(disable=True),
-            ),
-        )
-        return _parse_structured(response, SocialMetadata)
 
-    meta = call_gemini(run, notify, label="image-social")
-    meta = meta.model_copy(update={
-        "youtube_title": meta.youtube_title[:100],
-        "youtube_description": meta.youtube_description[:500],
-        "youtube_tags": _trim_tags(meta.youtube_tags, 450),
-        "instagram_hashtags": _validate_instagram_hashtags(meta.instagram_hashtags),
-    })
-    return meta
+def image_metadata_language(analysis: ImageAnalysis) -> str:
+    """The text's language when the post has text, else English."""
+    language = analysis.text_language.strip()
+    return language if analysis.has_text and language and language.lower() != "none" else "English"
 
 
 # ============================================================================
@@ -559,37 +652,6 @@ def render_image_prompts(plan: ImageRecreationPlan, analysis: ImageAnalysis) -> 
         "",
     ]
 
-    if analysis.has_text and plan.text_overlays:
-        lines += [
-            "=== TEXT OVERLAYS (add in Canva / CapCut) ===",
-            "(The original image has text — recreate these overlays after generating the base image)",
-            "",
-        ]
-        for i, ov in enumerate(plan.text_overlays, 1):
-            lines += [
-                f"[{i}] Text: '{ov.text}'",
-                f"    Position: {ov.position}",
-                f"    Style: {ov.style}",
-                f"    Purpose: {ov.purpose}",
-                f"    Canva step: {ov.canva_instruction}",
-                "",
-            ]
-        lines += [
-            "--- Canva / CapCut Full Workflow ---",
-            plan.canva_workflow,
-            "",
-            "─" * 55,
-            "",
-        ]
-    else:
-        lines += [
-            "=== TEXT OVERLAYS ===",
-            "No text overlays in the original image — generate the base image as-is.",
-            "",
-            "─" * 55,
-            "",
-        ]
-
     lines.append(render_audio_section(plan.suggested_audio))
     return "\n".join(lines)
 
@@ -630,76 +692,59 @@ def _image_cache_path(sha: str) -> Path:
 
 def _load_image_cached(sha: str) -> ImageAnalysisResult | None:
     p = _image_cache_path(sha)
-    if p.exists():
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            return ImageAnalysisResult(**data, from_cache=True)
-        except Exception:
-            pass
-    return None
-
-
-def analyze_image_url(url: str, notify: Notify = _noop_notify) -> ImageAnalysisResult:
-    """Download and analyse an image post. Returns cached result if available.
-    For Instagram URLs: uses the requests-based downloader (bypasses yt-dlp 400 errors).
-    For all other URLs: uses yt-dlp as before.
-    Image file is deleted immediately after Gemini processes it.
-    """
-    from recreate_video import detect_url_type, MediaType
-
-    safe_url = validate_public_video_url(url)
-    downloads = CONFIG.work_dir / "image_downloads"
-    temp_dir = downloads / f"tmp_{uuid.uuid4().hex[:10]}"
-
+    if not p.exists():
+        return None
     try:
-        url_type = detect_url_type(safe_url)
-        is_instagram = "instagram.com" in (safe_url or "").lower()
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["from_cache"] = True
+        result = ImageAnalysisResult(**data)
+        ImageAnalysis.model_validate(result.analysis)
+        if "text_meaning" not in result.analysis:  # cached before text meaning was read: analyse again
+            return None
+        return result
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning(f"[CACHE] ignoring unreadable image cache {p.name}: {exc}")
+        return None
 
-        if is_instagram:
-            # Instagram: use requests + cookies (bypasses yt-dlp HTTP 400)
-            notify("Downloading Instagram image...")
-            dl_img = download_instagram_image(safe_url, temp_dir, notify)
-            path = dl_img.path
-            title = dl_img.title
-            source_url = dl_img.source_url
-            extractor = "Instagram"
-        else:
-            # Other URLs: use yt-dlp as before
-            notify("Downloading image...")
-            downloaded = download_media(safe_url, temp_dir, notify)
-            if downloaded.media_type != "image":
-                raise URLVideoError(
-                    "This URL points to a video, not an image. "
-                    "Use the Video tab to recreate videos."
-                )
-            path = downloaded.path
-            title = downloaded.title
-            source_url = downloaded.source_url
-            extractor = downloaded.extractor
 
+def _pixel_aspect_ratio(path: Path) -> str | None:
+    try:
+        from PIL import Image
+
+        with Image.open(path) as image:
+            width, height = image.size
+    except Exception as exc:  # unreadable / unsupported format: keep Gemini's value
+        logger.warning(f"[IMAGE] could not read size of {path.name}: {exc}")
+        return None
+    return closest_aspect_ratio(width, height)
+
+
+def _analyze_image_file(
+    path: Path, *, source_url: str, title: str, extractor: str, notify: Notify = _noop_notify,
+) -> ImageAnalysisResult:
+    """Hash -> cache -> Gemini -> cache, for a downloaded or uploaded image.
+    The image file is always deleted afterwards (success, failure or cache
+    hit); only the analysis JSON is kept."""
+    try:
         image_sha = _sha256(path)
-        final_path = downloads / f"{image_sha}{path.suffix}"
-        if not final_path.exists():
-            shutil.move(str(path), final_path)
+        if cached := _load_image_cached(image_sha):
+            notify("Using saved analysis for this image")
+            return cached
+        analysis = analyze_image(path, notify)
+        # A screenshot's pixels include the phone UI, so for uploads Gemini's
+        # reading of the post's own shape is kept; downloads use real pixels.
+        if extractor != "upload" and (measured := _pixel_aspect_ratio(path)):
+            analysis = analysis.model_copy(update={"aspect_ratio": measured})
     finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-    if cached := _load_image_cached(image_sha):
-        notify("Using saved analysis for this image")
-        return cached
-
-    analysis = analyze_image(final_path, notify)
-
-    # Immediately delete the image file — only the analysis JSON is kept
-    try:
-        final_path.unlink(missing_ok=True)
-        logger.info(f"[CLEANUP] deleted image after analysis: {final_path.name}")
-    except OSError as exc:
-        logger.warning(f"[CLEANUP] could not delete image {final_path.name}: {exc}")
+        try:
+            path.unlink(missing_ok=True)
+            logger.info(f"[CLEANUP] deleted image after analysis: {path.name}")
+        except OSError as exc:
+            logger.warning(f"[CLEANUP] could not delete image {path.name}: {exc}")
 
     result = ImageAnalysisResult(
         image_sha=image_sha,
-        image_path=str(final_path),  # stored for reference; file is deleted
+        image_path=str(path),  # stored for reference; the file is deleted
         source_url=source_url,
         title=title,
         extractor=extractor,
@@ -712,23 +757,79 @@ def analyze_image_url(url: str, notify: Notify = _noop_notify) -> ImageAnalysisR
     return result
 
 
+def analyze_local_image(path: Path, title: str = "Uploaded image", notify: Notify = _noop_notify) -> ImageAnalysisResult:
+    """Analyse an uploaded image, with caching. The file is deleted afterwards."""
+    return _analyze_image_file(path, source_url=f"upload://{title}", title=title, extractor="upload", notify=notify)
+
+
+def analyze_image_url(url: str, notify: Notify = _noop_notify) -> ImageAnalysisResult:
+    """Download and analyse an image post. Returns cached result if available.
+    For Instagram URLs: uses the requests-based downloader (bypasses yt-dlp 400 errors).
+    For all other URLs: uses yt-dlp as before.
+    Image file is deleted immediately after Gemini processes it.
+    """
+    safe_url = validate_public_video_url(url)
+    downloads = CONFIG.work_dir / "image_downloads"
+    temp_dir = downloads / f"tmp_{uuid.uuid4().hex[:10]}"
+
+    try:
+        is_instagram = host_is(urlsplit(safe_url).hostname, "instagram.com")
+
+        if is_instagram:
+            # Instagram: use requests + cookies (bypasses yt-dlp HTTP 400)
+            notify("Downloading Instagram image...")
+            dl_img = download_instagram_image(safe_url, temp_dir, notify)
+            path = dl_img.path
+            title = dl_img.title
+            source_url = dl_img.source_url
+            extractor = "Instagram"
+        else:
+            # A plain image link is fetched directly; yt-dlp is for pages
+            # that wrap media (it got HTTP 403 from e.g. Wikimedia images).
+            notify("Downloading image...")
+            downloaded = download_direct_image(safe_url, temp_dir) or download_media(safe_url, temp_dir, notify)
+            if downloaded.media_type != "image":
+                raise URLVideoError(
+                    "This URL points to a video, not an image. "
+                    "Use the Video tab to recreate videos."
+                )
+            path = downloaded.path
+            title = downloaded.title
+            source_url = downloaded.source_url
+            extractor = downloaded.extractor
+
+        return _analyze_image_file(path, source_url=source_url, title=title, extractor=extractor, notify=notify)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+
+def add_image_social(generated: GeneratedImagePrompt, result: ImageAnalysisResult,
+                     notify: Notify = _noop_notify) -> GeneratedImagePrompt:
+    """The prompts plus their YouTube / Instagram metadata (one Gemini call),
+    also written into the saved prompt file."""
+    import dataclasses
+
+    analysis = ImageAnalysis.model_validate(result.analysis)
+    plan = ImageRecreationPlan.model_validate(generated.plan)
+    social = generate_social_metadata_for_image(analysis, plan, notify)
+    updated = dataclasses.replace(generated, social_metadata=social, social_text=render_social_metadata(social))
+    saved = Path(updated.saved_to)
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.write_text(updated.full_text(), encoding="utf-8")
+    return updated
+
 
 def generate_image_recreation(
     result: ImageAnalysisResult,
     notify: Notify = _noop_notify,
+    include_social: bool = True,
 ) -> GeneratedImagePrompt:
-    """Generate all prompts: image gen + text overlays + audio + social metadata."""
+    """Generate all prompts: image gen + audio, plus social metadata unless
+    include_social is False (the UI adds it after showing the prompts)."""
     analysis = ImageAnalysis.model_validate(result.analysis)
     plan = generate_image_plan(analysis, notify)
     prompt_text = render_image_prompts(plan, analysis)
-
-    try:
-        social_meta = generate_social_metadata_for_image(analysis, plan, notify)
-        social_text = render_social_metadata(social_meta)
-    except Exception as exc:
-        logger.warning(f"[SOCIAL] failed: {exc}")
-        social_meta = None
-        social_text = ""
 
     prompts_dir = CONFIG.work_dir / "image_prompts"
     prompts_dir.mkdir(parents=True, exist_ok=True)
@@ -738,10 +839,15 @@ def generate_image_recreation(
     generated = GeneratedImagePrompt(
         prompt_text=prompt_text,
         plan=plan.model_dump(),
-        social_text=social_text,
-        social_metadata=social_meta,
+        social_text="",
+        social_metadata=None,
         saved_to=saved_to,
     )
+    if include_social:
+        try:
+            generated = add_image_social(generated, result, notify)
+        except Exception as exc:
+            logger.warning(f"[SOCIAL] failed: {exc}")
     (prompts_dir / f"{stem}.txt").write_text(generated.full_text(), encoding="utf-8")
     (prompts_dir / f"{stem}.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
     logger.info(f"[IMAGE-PROMPT] saved {stem}.txt")
@@ -784,7 +890,7 @@ def run_app() -> None:
     st.caption(
         "Paste a public Instagram image post URL. "
         "Gemini analyses it and writes copy-paste prompts for "
-        "Nano Banana, Nano Banana Pro, FLUX, Midjourney, SD — plus text overlays, "
+        "Nano Banana, Nano Banana Pro, FLUX, Midjourney, SD (with any text in the image built in), "
         "audio recommendation, and social media metadata."
     )
 
@@ -844,7 +950,7 @@ def run_app() -> None:
                 f"{analysis.aspect_ratio}"
             )
             if analysis.has_text:
-                st.markdown(f":orange[**Text overlays detected:** {len(analysis.text_overlays)}]")
+                st.markdown(f":orange[**Text in the image:** {len(analysis.text_overlays)} — written into the prompts]")
             st.write(analysis.summary)
             st.caption(f"**Hook:** {analysis.hook}")
             audio = analysis.suggested_audio
@@ -881,18 +987,17 @@ def run_app() -> None:
 
     if CONFIG.show_prompt:
         # ── Results tabs ──────────────────────────────────────────────────────
-        tab_nb, tab_flux, tab_sd, tab_text, tab_audio, tab_social = st.tabs([
+        tab_nb, tab_flux, tab_sd, tab_audio, tab_social = st.tabs([
             "🍌 Nano Banana",
             "🌀 FLUX / MJ",
             "🖥️ Stable Diffusion",
-            "✍️ Text Overlays",
             "🎵 Audio",
             "📲 Social",
         ])
 
         with tab_nb:
             st.subheader("Nano Banana / Nano Banana Pro Prompt")
-            st.caption("Paste this directly into Nano Banana or Nano Banana Pro.")
+            st.caption("One complete prompt, including any text in the image. Paste it as-is.")
             _show_copyable(st, plan.nano_banana_prompt)
 
         with tab_flux:
@@ -906,39 +1011,16 @@ def run_app() -> None:
             st.markdown("**Negative prompt:**")
             _show_copyable(st, plan.negative_prompt)
 
-        with tab_text:
-            st.subheader("Text Overlay Recreation")
-            if analysis.has_text and plan.text_overlays:
-                st.info(
-                    f"The original has {len(plan.text_overlays)} text overlay(s). "
-                    "Add these AFTER generating your base image in Canva or CapCut."
-                )
-                for i, ov in enumerate(plan.text_overlays, 1):
-                    with st.container(border=True):
-                        st.markdown(f"**[{i}] Text:**")
-                        _show_copyable(st, ov.text)
-                        st.markdown(
-                            f"**Position:** {ov.position} | "
-                            f"**Style:** {ov.style} | "
-                            f"**Purpose:** {ov.purpose}"
-                        )
-                        st.caption(f"Canva step: {ov.canva_instruction}")
-                st.divider()
-                st.markdown("**Full Canva / CapCut Workflow:**")
-                _show_copyable(st, plan.canva_workflow)
-            else:
-                st.info("No text overlays in the original — generate the base image as-is.")
-
         with tab_audio:
             st.subheader("Recommended Audio for Instagram Reel")
-            audio = plan.suggested_audio
-            with st.container(border=True):
+            render_trending_audio(st, generated.social_metadata)
+            with st.expander("Gemini's own pick (from memory, not checked with search)"):
+                audio = plan.suggested_audio
                 st.markdown(f"**Primary: {audio.track_name}** by {audio.artist_name}")
                 st.markdown(f"Genre: {audio.genre} | Feel: {audio.bpm_feel}")
                 st.caption(audio.mood_match)
                 st.markdown("**Search on Instagram audio:**")
                 _show_copyable(st, audio.instagram_search_query)
-            with st.container(border=True):
                 st.markdown(
                     f"**Alternative: {audio.alternative_track_name}** "
                     f"by {audio.alternative_artist_name}"
@@ -948,24 +1030,7 @@ def run_app() -> None:
 
         with tab_social:
             st.subheader("📲 Post to Social Media")
-            social = generated.social_metadata
-            if social:
-                yt_tab, ig_tab = st.tabs(["▶️ YouTube", "📸 Instagram"])
-                with yt_tab:
-                    st.markdown("**📌 Title**")
-                    _show_copyable(st, social.youtube_title)
-                    st.caption(f"{len(social.youtube_title)}/100 chars")
-                    st.markdown("**📄 Description**")
-                    _show_copyable(st, social.youtube_description)
-                    st.markdown(f"**🏷️ Tags** ({len(social.youtube_tags)}/450 chars)")
-                    _show_copyable(st, social.youtube_tags)
-                with ig_tab:
-                    st.markdown("**✍️ Caption**")
-                    _show_copyable(st, social.instagram_caption)
-                    st.markdown("**#️⃣ Hashtags**")
-                    _show_copyable(st, social.instagram_hashtags)
-            else:
-                st.warning("Social metadata generation failed — try regenerating.")
+            render_social(st, generated.social_metadata)
 
     st.divider()
     st.download_button(
