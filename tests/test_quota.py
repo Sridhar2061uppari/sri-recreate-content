@@ -9,10 +9,10 @@ from google.genai.errors import ClientError
 import recreate_video as rv
 
 CHAINS = {
-    "analysis": ("gemini-2.5-flash", "gemini-3.5-flash-lite"),
-    "text": ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite"),
-    "metadata": ("gemini-2.5-flash-lite", "gemini-3.5-flash-lite"),
-    "story": ("gemini-2.5-flash-lite", "gemini-3.5-flash-lite"),
+    "analysis": ("gemini-3.6-flash", "gemini-3.5-flash-lite"),
+    "text": ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"),
+    "metadata": ("gemini-3.6-flash", "gemini-3.5-flash-lite"),
+    "story": ("gemini-3.6-flash", "gemini-3.5-flash-lite"),
 }
 NOV_11 = datetime(2026, 11, 11, 12, 0, tzinfo=rv._PACIFIC)
 
@@ -65,12 +65,12 @@ def failing_on(errors):
 
 class TestDailyQuota:
     def test_switches_to_next_model(self, env):
-        fn, calls = failing_on({"gemini-2.5-flash": [quota_error(PER_DAY)]})
+        fn, calls = failing_on({"gemini-3.6-flash": [quota_error(PER_DAY)]})
         assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini-3.5-flash-lite"
-        assert calls == ["gemini-2.5-flash", "gemini-3.5-flash-lite"]
+        assert calls == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
 
     def test_used_up_model_is_not_retried_by_later_calls(self, env):
-        fn, _ = failing_on({"gemini-2.5-flash": [quota_error(PER_DAY)]})
+        fn, _ = failing_on({"gemini-3.6-flash": [quota_error(PER_DAY)]})
         rv.call_gemini(fn, task="analysis", throttle=False)
         fn2, calls2 = failing_on({})
         rv.call_gemini(fn2, task="analysis", throttle=False)
@@ -85,40 +85,40 @@ class TestDailyQuota:
         assert calls == []
 
     def test_memory_survives_restart(self, env):
-        rv._mark_unavailable("gemini-2.5-flash", "daily free quota used up")
+        rv._mark_unavailable("gemini-3.6-flash", "daily free quota used up")
         rv._STATE.quota = None  # new process: state is re-read from disk
-        assert "gemini-2.5-flash" in rv._unavailable_models()
+        assert "gemini-3.6-flash" in rv._unavailable_models()
 
     def test_memory_clears_on_next_pacific_day(self, env, monkeypatch):
-        rv._mark_unavailable("gemini-2.5-flash", "daily free quota used up")
+        rv._mark_unavailable("gemini-3.6-flash", "daily free quota used up")
         monkeypatch.setattr(rv, "_pacific_now", lambda: datetime(2026, 11, 12, 0, 1, tzinfo=rv._PACIFIC))
         assert rv._unavailable_models() == {}
 
     def test_calls_are_counted_per_model(self, env):
-        fn, _ = failing_on({"gemini-2.5-flash": [quota_error(PER_DAY)]})
+        fn, _ = failing_on({"gemini-3.6-flash": [quota_error(PER_DAY)]})
         rv.call_gemini(fn, task="analysis", throttle=False)
-        assert rv.quota_snapshot()["calls"] == {"gemini-2.5-flash": 1, "gemini-3.5-flash-lite": 1}
+        assert rv.quota_snapshot()["calls"] == {"gemini-3.6-flash": 1, "gemini-3.5-flash-lite": 1}
 
 
 class TestUnusableModels:
     def test_limit_zero_means_not_on_free_tier(self, env):
-        fn, _ = failing_on({"gemini-2.5-flash": [quota_error(PER_DAY, value="0")]})
+        fn, _ = failing_on({"gemini-3.6-flash": [quota_error(PER_DAY, value="0")]})
         rv.call_gemini(fn, task="analysis", throttle=False)
-        assert rv._unavailable_models()["gemini-2.5-flash"] == "not available on the free tier"
+        assert rv._unavailable_models()["gemini-3.6-flash"] == "not available on the free tier"
 
     def test_model_not_found_skips_instead_of_failing(self, env):
         missing = ClientError(404, {"error": {"code": 404, "status": "NOT_FOUND",
-                                              "message": "models/gemini-2.5-flash is not found"}})
-        fn, calls = failing_on({"gemini-2.5-flash": [missing]})
+                                              "message": "models/gemini-3.6-flash is not found"}})
+        fn, calls = failing_on({"gemini-3.6-flash": [missing]})
         assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini-3.5-flash-lite"
-        assert rv._unavailable_models()["gemini-2.5-flash"] == "model not found"
+        assert rv._unavailable_models()["gemini-3.6-flash"] == "model not found"
 
     def test_other_client_errors_stay_fatal(self, env):
         bad = ClientError(400, {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "bad schema"}})
-        fn, calls = failing_on({"gemini-2.5-flash": [bad]})
+        fn, calls = failing_on({"gemini-3.6-flash": [bad]})
         with pytest.raises(rv.GeminiCallError):
             rv.call_gemini(fn, task="analysis", throttle=False)
-        assert calls == ["gemini-2.5-flash"]
+        assert calls == ["gemini-3.6-flash"]
         assert rv._unavailable_models() == {}
 
 
@@ -135,69 +135,69 @@ def server_error():
 
 def single_model_chain(monkeypatch):
     monkeypatch.setattr(rv, "CONFIG", dataclasses.replace(
-        rv.CONFIG, task_models={**rv.CONFIG.task_models, "analysis": ("gemini-2.5-flash",)}))
+        rv.CONFIG, task_models={**rv.CONFIG.task_models, "analysis": ("gemini-3.6-flash",)}))
 
 
 class TestPerMinute:
     def test_switches_at_once_when_another_model_is_free(self, env):
-        fn, calls = failing_on({"gemini-2.5-flash": [quota_error(PER_MINUTE, retry="37s")]})
+        fn, calls = failing_on({"gemini-3.6-flash": [quota_error(PER_MINUTE, retry="37s")]})
         assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini-3.5-flash-lite"
-        assert calls == ["gemini-2.5-flash", "gemini-3.5-flash-lite"] and env == []  # no waiting
-        assert rv._cooling_models()["gemini-2.5-flash"] == pytest.approx(37, abs=1)
+        assert calls == ["gemini-3.6-flash", "gemini-3.5-flash-lite"] and env == []  # no waiting
+        assert rv._cooling_models()["gemini-3.6-flash"] == pytest.approx(37, abs=1)
         assert rv._unavailable_models() == {}  # only a short cooldown, not "used up"
 
     def test_waits_google_retry_delay_when_no_other_model(self, env, monkeypatch):
         single_model_chain(monkeypatch)
-        fn, calls = failing_on({"gemini-2.5-flash": [quota_error(PER_MINUTE, retry="37s")]})
-        assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini-2.5-flash"
-        assert calls == ["gemini-2.5-flash", "gemini-2.5-flash"]
+        fn, calls = failing_on({"gemini-3.6-flash": [quota_error(PER_MINUTE, retry="37s")]})
+        assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini-3.6-flash"
+        assert calls == ["gemini-3.6-flash", "gemini-3.6-flash"]
         assert len(env) == 1 and 38.0 <= env[0] <= 40.0
 
 
 class TestBusyModels:
     def test_other_server_error_gets_one_quick_retry(self, env):
-        fn, calls = failing_on({"gemini-2.5-flash": [server_error()]})
-        assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini-2.5-flash"
-        assert calls == ["gemini-2.5-flash", "gemini-2.5-flash"]
+        fn, calls = failing_on({"gemini-3.6-flash": [server_error()]})
+        assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini-3.6-flash"
+        assert calls == ["gemini-3.6-flash", "gemini-3.6-flash"]
         assert len(env) == 1 and env[0] <= 2.5
 
     def test_other_server_error_twice_switches_and_cools_down(self, env):
-        fn, calls = failing_on({"gemini-2.5-flash": [server_error(), server_error()]})
+        fn, calls = failing_on({"gemini-3.6-flash": [server_error(), server_error()]})
         assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini-3.5-flash-lite"
-        assert calls == ["gemini-2.5-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
-        assert rv._cooling_models()["gemini-2.5-flash"] == pytest.approx(rv.COOLDOWN_BUSY_SECONDS, abs=2)
+        assert calls == ["gemini-3.6-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
+        assert rv._cooling_models()["gemini-3.6-flash"] == pytest.approx(rv.COOLDOWN_BUSY_SECONDS, abs=2)
 
     def test_high_demand_switches_at_once(self, env):
-        fn, calls = failing_on({"gemini-2.5-flash": [busy_error()]})
+        fn, calls = failing_on({"gemini-3.6-flash": [busy_error()]})
         assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini-3.5-flash-lite"
-        assert calls == ["gemini-2.5-flash", "gemini-3.5-flash-lite"] and env == []  # no retry, no wait
-        assert rv._cooling_models()["gemini-2.5-flash"] == pytest.approx(rv.COOLDOWN_BUSY_SECONDS, abs=2)
+        assert calls == ["gemini-3.6-flash", "gemini-3.5-flash-lite"] and env == []  # no retry, no wait
+        assert rv._cooling_models()["gemini-3.6-flash"] == pytest.approx(rv.COOLDOWN_BUSY_SECONDS, abs=2)
 
     def test_next_call_starts_on_a_model_that_is_answering(self, env):
-        rv._cool_down("gemini-2.5-flash", 300)
+        rv._cool_down("gemini-3.6-flash", 300)
         fn, calls = failing_on({})
         rv.call_gemini(fn, task="analysis", throttle=False)
         assert calls == ["gemini-3.5-flash-lite"]
 
     def test_cooldown_ends(self, env, monkeypatch):
-        rv._cool_down("gemini-2.5-flash", 300)
+        rv._cool_down("gemini-3.6-flash", 300)
         clock = rv.time.monotonic() + 301
         monkeypatch.setattr(rv.time, "monotonic", lambda: clock)
         fn, calls = failing_on({})
         rv.call_gemini(fn, task="analysis", throttle=False)
-        assert calls == ["gemini-2.5-flash"]
+        assert calls == ["gemini-3.6-flash"]
 
     def test_every_model_busy_backs_off_instead_of_failing(self, env):
-        fn, calls = failing_on({"gemini-2.5-flash": [busy_error()], "gemini-3.5-flash-lite": [busy_error()] * 2})
+        fn, calls = failing_on({"gemini-3.6-flash": [busy_error()], "gemini-3.5-flash-lite": [busy_error()] * 2})
         # Last model standing: it backs off (5 s, 10 s) on that model until it answers.
         assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini-3.5-flash-lite"
-        assert calls == ["gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash-lite",
+        assert calls == ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash-lite",
                          "gemini-3.5-flash-lite"]
         assert len(env) == 2 and min(env) >= 5
 
     def test_sidebar_shows_cooling_models(self, env):
-        rv._cool_down("gemini-2.5-flash", 120)
-        assert "gemini-2.5-flash" in rv.quota_snapshot()["cooling"]
+        rv._cool_down("gemini-3.6-flash", 120)
+        assert "gemini-3.6-flash" in rv.quota_snapshot()["cooling"]
 
 
 class TestFilesCalls:
@@ -220,7 +220,8 @@ class TestFreeTierGuard:
             assert set(default.split(",")) <= rv.FREE_TIER_MODELS
 
     def test_shut_down_model_is_dropped_from_chains(self, env, monkeypatch):
-        assert "gemini-2.5-flash" in rv.CONFIG.models_for("analysis")
+        assert "gemini-3.6-flash" in rv.CONFIG.models_for("analysis")
+        monkeypatch.setitem(rv.MODEL_SHUTDOWN, "gemini-3.6-flash", datetime(2026, 12, 1, tzinfo=rv._PACIFIC).date())
         monkeypatch.setattr(rv, "_pacific_now", lambda: datetime(2026, 12, 1, 0, 0, tzinfo=rv._PACIFIC))
         assert rv.CONFIG.models_for("analysis") == ["gemini-3.5-flash-lite"]
 
@@ -228,21 +229,24 @@ class TestFreeTierGuard:
 class TestModelOrder:
     def test_newest_working_model_leads_and_slow_lite_is_last(self):
         chain = rv.DEFAULT_MODEL_CHAIN.split(",")
-        assert chain[0] == "gemini-3.6-flash" and chain[-1] == "gemini-3.1-flash-lite"
+        assert chain == ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+        assert all("2.5" not in m for m in rv.FREE_TIER_MODELS)
         assert "gemini-3.8-flash" not in chain and "gemini-3.7-flash" not in chain
 
-    def test_search_steps_start_on_the_models_with_free_search(self):
-        assert rv.METADATA_MODEL_CHAIN.split(",") == ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
-        story = rv.STORY_MODEL_CHAIN.split(",")
-        assert story[:3] == ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.6-flash"]
-        assert set(rv.METADATA_MODEL_CHAIN.split(",")) == rv.FREE_SEARCH_MODELS
+    def test_only_3x_models_in_all_default_chains(self):
+        assert set(rv.METADATA_MODEL_CHAIN.split(",")) <= rv.FREE_SEARCH_MODELS
         assert rv.TASK_MODEL_ENV["metadata"][1] == rv.METADATA_MODEL_CHAIN
         assert rv.TASK_MODEL_ENV["story"][1] == rv.STORY_MODEL_CHAIN
         assert rv.TASK_MODEL_ENV["analysis"][1] == rv.TASK_MODEL_ENV["text"][1] == rv.DEFAULT_MODEL_CHAIN
 
-    def test_metadata_list_without_a_search_model_is_reported(self):
+    def test_deprecated_25_models_are_filtered_from_env_lists(self, monkeypatch):
+        monkeypatch.setenv("GEMINI_METADATA_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-3.6-flash")
+        assert rv._env_models("GEMINI_METADATA_MODELS", rv.METADATA_MODEL_CHAIN) == ("gemini-3.6-flash",)
+
+    def test_metadata_list_without_a_search_model_is_reported(self, monkeypatch):
+        monkeypatch.setattr(rv, "FREE_SEARCH_MODELS", frozenset({"gemini-3.6-flash"}))
         cfg = dataclasses.replace(rv.CONFIG, task_models={
-            **rv.CONFIG.task_models, "metadata": ("gemini-3.6-flash", "gemini-3.5-flash")})
+            **rv.CONFIG.task_models, "metadata": ("gemini-3.5-flash", "gemini-3.5-flash-lite")})
         assert any("GEMINI_METADATA_MODELS has no model that can use Google Search" in p for p in cfg.problems())
 
     def test_every_default_model_is_accepted(self):
@@ -329,13 +333,13 @@ class TestMultiKeyRotation:
         def fn(model):
             label = rv._key_label(rv._active_key_id())
             seen.append((label, model))
-            if label == "GEMINI_API_KEY" and model == "gemini-2.5-flash":
+            if label == "GEMINI_API_KEY" and model == "gemini-3.6-flash":
                 raise quota_error(PER_DAY)
             return f"{label}:{model}"
 
         result = rv.call_gemini(fn, task="analysis", throttle=False)
-        assert result == "gemini1:gemini-2.5-flash"
-        assert seen == [("GEMINI_API_KEY", "gemini-2.5-flash"), ("gemini1", "gemini-2.5-flash")]
+        assert result == "gemini1:gemini-3.6-flash"
+        assert seen == [("GEMINI_API_KEY", "gemini-3.6-flash"), ("gemini1", "gemini-3.6-flash")]
 
     def test_rate_limit_shifts_to_backup_key_without_waiting(self, multi_env):
         seen = []
@@ -347,9 +351,9 @@ class TestMultiKeyRotation:
                 raise quota_error(PER_MINUTE, retry="30s")
             return f"{label}:{model}"
 
-        assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini1:gemini-2.5-flash"
+        assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini1:gemini-3.6-flash"
         assert multi_env == []
-        assert seen == [("GEMINI_API_KEY", "gemini-2.5-flash"), ("gemini1", "gemini-2.5-flash")]
+        assert seen == [("GEMINI_API_KEY", "gemini-3.6-flash"), ("gemini1", "gemini-3.6-flash")]
 
     def test_proactive_rpm_shift_avoids_sleep_when_approaching_limit(self, multi_env, monkeypatch):
         # Simulate key1 having just hit rpm - 1 calls within the last 60s
@@ -366,7 +370,7 @@ class TestMultiKeyRotation:
             seen.append(rv._key_label(rv._active_key_id()))
             return model
 
-        assert rv.call_gemini(fn, task="analysis", throttle=True) == "gemini-2.5-flash"
+        assert rv.call_gemini(fn, task="analysis", throttle=True) == "gemini-3.6-flash"
         assert seen == ["gemini1"]
         assert slept == []
 

@@ -148,19 +148,20 @@ def _seconds_until_quota_reset() -> int:
     return max(0, int((midnight - now).total_seconds()))
 
 
-# Models a free-tier key can use (each one answered on a free key, 2026-11-12).
-# gemini-3.8-flash and gemini-3.7-flash are left out: on the free key they
-# hung for 60-110 s and then answered 503 "high demand". gemini-2.5-pro is
-# gone for new users (404). Add a model only once it answers on a free key.
+# Models a free-tier key can use (Gemini 3.x free-tier models; 2.5 models
+# are deprecated and removed). gemini-3.8-flash and gemini-3.7-flash are left
+# out: on the free key they hung for 60-110 s and then answered 503 "high demand".
+# Add a model only once it answers on a free key.
 FREE_TIER_MODELS = frozenset({
     "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
-    "gemini-2.5-flash", "gemini-2.5-flash-lite",
 })
 
-# Shutdown dates from the deprecations page. From that date the model is
-# dropped from every chain: Google routes its requests to another model, so
-# keeping it would only spend that other model's quota twice.
-MODEL_SHUTDOWN = {"gemini-2.5-flash": date(2026, 12, 1)}
+DEPRECATED_MODELS = frozenset({"gemini-2.5-flash", "gemini-2.5-flash-lite"})
+
+# Shutdown dates from the deprecations page (empty when none of the active
+# free-tier models have an upcoming shutdown). From that date a model is
+# dropped from every chain automatically.
+MODEL_SHUTDOWN: dict[str, date] = {}
 
 # Which models each kind of Gemini call tries, in order. call_gemini starts
 # with the first model that is not used up today and not cooling down after
@@ -170,24 +171,12 @@ MODEL_SHUTDOWN = {"gemini-2.5-flash": date(2026, 12, 1)}
 #   metadata: writes the YouTube / Instagram metadata (Google Search)
 #   story:    Summarise to Short's fact-checked script (Google Search)
 # Newest full model first; gemini-3.1-flash-lite last (works, but took ~25 s
-# for a one-word reply). Google Search runs only on the 2.5 models
-# (FREE_SEARCH_MODELS; the 3.x free tier refuses it with a 429), so the steps
-# that search start on them: metadata uses nothing else -- it is only written
-# from real search results -- and the summary script falls back to the newest
-# models without search. gemini-2.5-flash drops out automatically at its
-# shutdown on 2026-12-01.
-DEFAULT_MODEL_CHAIN = (
-    "gemini-3.6-flash,gemini-3.5-flash,gemini-2.5-flash,gemini-3.5-flash-lite,gemini-2.5-flash-lite,"
-    "gemini-3.1-flash-lite"
-)
-METADATA_MODEL_CHAIN = "gemini-2.5-flash,gemini-2.5-flash-lite"
-STORY_MODEL_CHAIN = (
-    "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite,"
-    "gemini-3.1-flash-lite"
-)
-# Free-tier models whose quota includes Grounding with Google Search (500
-# requests/day, shared by both). Every 3.x model answers 429 with search on.
-FREE_SEARCH_MODELS = frozenset({"gemini-2.5-flash", "gemini-2.5-flash-lite"})
+# for a one-word reply).
+DEFAULT_MODEL_CHAIN = "gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+METADATA_MODEL_CHAIN = DEFAULT_MODEL_CHAIN
+STORY_MODEL_CHAIN = DEFAULT_MODEL_CHAIN
+# Free-tier 3.x models used for Grounding with Google Search.
+FREE_SEARCH_MODELS = FREE_TIER_MODELS
 # Steps whose result is only used when it came from a real Google Search.
 SEARCH_ONLY_TASKS = frozenset({"metadata"})
 TASK_MODEL_ENV = {
@@ -204,9 +193,7 @@ TIMEOUT_SEARCH_SECONDS = 90  # Google Search grounding adds a few searches
 TIMEOUT_IMAGE_SECONDS = 90
 TIMEOUT_VIDEO_SECONDS = 180
 TIMEOUT_LONG_VIDEO_SECONDS = 300  # Summarise to Short: sources up to 5 minutes
-# Metadata needs little reasoning: a small thinking budget on gemini-2.5-flash
-# makes it noticeably faster.
-METADATA_THINKING_BUDGET = 512
+METADATA_THINKING_BUDGET: int | None = None
 
 
 def gemini_http_options(timeout_seconds: int) -> dict:
@@ -274,13 +261,20 @@ def _key_label(key_id: str) -> str:
     return key_id.split(":", 1)[0]
 
 
+def _env_models(name: str, default: str) -> tuple[str, ...]:
+    items = [m for m in _env_list(name, default) if m not in DEPRECATED_MODELS]
+    if not items:
+        items = [m for m in default.split(",") if m.strip() and m.strip() not in DEPRECATED_MODELS]
+    return tuple(items)
+
+
 @dataclass(frozen=True)
 class Config:
     api_key: str = field(default_factory=_primary_api_key_from_env)
     extra_api_keys: tuple[tuple[str, str], ...] = field(default_factory=_extra_api_keys_from_env)
     soft_daily_limit: int = max(0, _env_int("GEMINI_KEY_SOFT_DAILY_LIMIT", 15))
     task_models: dict[str, tuple[str, ...]] = field(default_factory=lambda: {
-        task: tuple(_env_list(env_name, default)) for task, (env_name, default) in TASK_MODEL_ENV.items()
+        task: _env_models(env_name, default) for task, (env_name, default) in TASK_MODEL_ENV.items()
     })
     rpm: int = max(1, _env_int("GEMINI_RPM", 8))
     max_wait_seconds: int = max(30, _env_int("RATE_LIMIT_MAX_WAIT_SECONDS", 900))
@@ -2262,7 +2256,7 @@ class TrendingAudio(BaseModel):
 
 
 def _audio_list(value: Any) -> list[dict]:
-    """Gemini's trending_audio, tolerant of the shapes 2.5-flash-lite sends:
+    """Gemini's trending_audio, tolerant of quirks from lite models:
     one object, plain strings, or other key names."""
     if isinstance(value, (dict, str)):
         value = [value]
@@ -2330,7 +2324,7 @@ class SocialMetadataDraft(BaseModel):
     @field_validator("search_insights", "trending_now", mode="before")
     @classmethod
     def _insights_as_text(cls, value: Any) -> Any:
-        # gemini-2.5-flash-lite sometimes sends this as {"youtube_searches": [...], ...}.
+        # Lite models sometimes send this as {"youtube_searches": [...], ...}.
         if isinstance(value, dict):
             return " ".join(f"{key}: {', '.join(map(str, v)) if isinstance(v, list) else v}."
                             for key, v in value.items())
@@ -2362,8 +2356,8 @@ def grounding_label(queries: list[str], sources: list[dict[str, str]], model: st
     by = f" · {model}" if model else ""
     if queries or sources:
         return f"🔎 Researched with Google Search{by} ({len(queries)} searches, {len(sources)} sources)"
-    return (f"⚠️ Not grounded{by} -- written without Google Search (the 2.5 models were busy or "
-            "today's 500 free searches are used up)")
+    return (f"⚠️ Not grounded{by} -- written without Google Search (search models were busy or "
+            "today's free searches are used up)")
 
 
 # How each reference purpose is attached to a video generator. Kept in code
@@ -3039,7 +3033,7 @@ def _metadata_language_rule(language: str) -> str:
 
 def _metadata_prompt(context: str, kind: str, language: str, search: bool, audio_language: str = "") -> str:
     """kind: "video" (a Short / Reel) or "image" (a post). With search=True the
-    reply is plain-text JSON, because 2.5 models cannot combine Google Search
+    reply is plain-text JSON, because Search grounding cannot always combine
     with a response schema."""
     is_video = kind == "video"
     if search:
@@ -3338,8 +3332,8 @@ def _parse_json_reply(response: Any, schema: type[BaseModel]) -> BaseModel:
         if start < 0:
             raise
         try:
-            # The first complete object; gemini-2.5-flash-lite sometimes
-            # adds a stray "}" or a second copy after it.
+            # The first complete object; some models occasionally
+            # add a stray "}" or a second copy after it.
             data, _ = json.JSONDecoder().raw_decode(text, start)
             return schema.model_validate(data)
         except ValueError as exc:
@@ -3362,15 +3356,13 @@ def generate_with_optional_search(
     """One free-tier Gemini call, grounded in Google Search when it can be.
 
     On a model whose free tier includes Google Search (FREE_SEARCH_MODELS) the
-    call searches; 2.5 models cannot combine search with a response schema, so
-    build_prompt(True) must ask for JSON as plain text. Otherwise -- or once
-    today's free search quota is used up -- build_prompt(False) runs with the
-    schema enforced. Returns (result, searches run, sources used, model);
-    both lists are empty when nothing was searched. `contents_before` (e.g.
-    images) is sent ahead of the prompt. `thinking_budget` caps
-    gemini-2.5-flash's thinking (faster replies); other models ignore it. If
-    a search-capable model answers without searching, it is asked once more,
-    insisting.
+    call searches; build_prompt(True) asks for JSON as plain text so Google Search
+    can run without schema conflicts. Otherwise -- or once today's free search
+    quota is used up -- build_prompt(False) runs with the schema enforced. Returns
+    (result, searches run, sources used, model); both lists are empty when nothing
+    was searched. `contents_before` (e.g. images) is sent ahead of the prompt.
+    `thinking_budget` caps thinking when supported; if a search-capable model
+    answers without searching, it is asked once more, insisting.
 
     require_search: only a grounded answer is returned. Only the search
     models are tried, an answer that still did not search moves on to the
@@ -3395,7 +3387,7 @@ def generate_with_optional_search(
             "temperature": temperature,
             "automatic_function_calling": genai_types.AutomaticFunctionCallingConfig(disable=True),
         }
-        if thinking_budget is not None and model == "gemini-2.5-flash":
+        if thinking_budget is not None:
             options["thinking_config"] = genai_types.ThinkingConfig(thinking_budget=thinking_budget)
         if search:
             options["tools"] = [genai_types.Tool(google_search=genai_types.GoogleSearch())]
@@ -3457,7 +3449,7 @@ def generate_with_optional_search(
 def _search_used_up_message() -> str:
     return (
         "Metadata is only written from Google Search results, and today's free Google Search quota "
-        "(500 searches a day, shared by gemini-2.5-flash and gemini-2.5-flash-lite) is used up. "
+        "is used up across all configured keys. "
         f"It resets at midnight Pacific time, in about {_format_reset_wait()}."
     )
 
@@ -3483,7 +3475,7 @@ def chosen_audio_language() -> str:
 def generate_metadata(context: str, kind: str, language: str, notify: Notify = _noop_notify,
                       audio_language: str = "", category_hashtag: str = "") -> SocialMetadata:
     """YouTube + Instagram metadata, written only from Google Search results
-    (gemini-2.5-flash, then gemini-2.5-flash-lite). With no grounded answer it
+    (using the 3.x free-tier search models). With no grounded answer it
     raises GeminiCallError / QuotaExhaustedError instead of guessing.
     audio_language: the audience's language for the trending sounds; the
     sidebar choice wins, then this, then `language`.
@@ -3939,7 +3931,7 @@ ANALYSIS_VERSION = 3
 
 # The weakest free models: an analysis or prompt they wrote is flagged in the
 # UI, and an analysis is not cached so the next try can use a stronger one.
-LITE_MODELS = frozenset({"gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3.1-flash-lite"})
+LITE_MODELS = frozenset({"gemini-3.5-flash-lite", "gemini-3.1-flash-lite"})
 
 
 def save_first_frame(video: Path, video_sha: str) -> str:
