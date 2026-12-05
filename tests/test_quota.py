@@ -283,3 +283,188 @@ class TestYoutubeFormat:
     def test_limit_is_on_the_short_side(self):
         fmt = rv.video_format(720)
         assert "[height<=1280][width<=1280]" in fmt and "[height<=720]" not in fmt
+
+
+class TestMultiKeyRotation:
+    @pytest.fixture
+    def multi_env(self, tmp_path, monkeypatch):
+        extra = (("gemini1", "secret-key-2"), ("gemini2", "secret-key-3"))
+        cfg = dataclasses.replace(
+            rv.CONFIG,
+            api_key="secret-key-1",
+            extra_api_keys=extra,
+            soft_daily_limit=0,
+            rpm=8,
+            work_dir=tmp_path,
+            max_wait_seconds=600,
+            task_models=dict(CHAINS),
+        )
+        monkeypatch.setattr(rv, "CONFIG", cfg)
+        monkeypatch.setattr(rv._STATE, "quota", None)
+        monkeypatch.setattr(rv._STATE, "cooldowns", {})
+        monkeypatch.setattr(rv._STATE, "clients", {})
+        monkeypatch.setattr(rv._STATE, "last_calls", {})
+        monkeypatch.setattr(rv._STATE, "recent_calls", {})
+        monkeypatch.setattr(rv, "_pacific_now", lambda: NOV_11)
+        waits = []
+        monkeypatch.setattr(rv, "_wait_with_countdown", lambda seconds, reason, notify: waits.append(seconds))
+        return waits
+
+    def test_collects_and_deduplicates_keys(self, monkeypatch):
+        monkeypatch.setenv("GEMINI_API_KEY", "k1")
+        monkeypatch.setenv("gemini", "k1")  # duplicate of GEMINI_API_KEY
+        monkeypatch.setenv("gemini1", "k2")
+        monkeypatch.setenv("gemini2", "k3")
+        cfg = rv.Config(
+            api_key=rv._primary_api_key_from_env(),
+            extra_api_keys=rv._extra_api_keys_from_env(),
+        )
+        keys = cfg.configured_keys()
+        assert [secret for _, secret in keys] == ["k1", "k2", "k3"]
+        assert [rv._key_label(k_id) for k_id, _ in keys] == ["GEMINI_API_KEY", "gemini1", "gemini2"]
+
+    def test_daily_quota_shifts_key_before_degrading_model(self, multi_env):
+        seen = []
+
+        def fn(model):
+            label = rv._key_label(rv._active_key_id())
+            seen.append((label, model))
+            if label == "GEMINI_API_KEY" and model == "gemini-2.5-flash":
+                raise quota_error(PER_DAY)
+            return f"{label}:{model}"
+
+        result = rv.call_gemini(fn, task="analysis", throttle=False)
+        assert result == "gemini1:gemini-2.5-flash"
+        assert seen == [("GEMINI_API_KEY", "gemini-2.5-flash"), ("gemini1", "gemini-2.5-flash")]
+
+    def test_rate_limit_shifts_to_backup_key_without_waiting(self, multi_env):
+        seen = []
+
+        def fn(model):
+            label = rv._key_label(rv._active_key_id())
+            seen.append((label, model))
+            if label == "GEMINI_API_KEY":
+                raise quota_error(PER_MINUTE, retry="30s")
+            return f"{label}:{model}"
+
+        assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini1:gemini-2.5-flash"
+        assert multi_env == []
+        assert seen == [("GEMINI_API_KEY", "gemini-2.5-flash"), ("gemini1", "gemini-2.5-flash")]
+
+    def test_proactive_rpm_shift_avoids_sleep_when_approaching_limit(self, multi_env, monkeypatch):
+        # Simulate key1 having just hit rpm - 1 calls within the last 60s
+        key_ids = rv._configured_key_ids()
+        now = rv.time.monotonic()
+        rv._STATE.last_calls[key_ids[0]] = now
+        rv._STATE.recent_calls[key_ids[0]] = [now] * (rv.CONFIG.rpm - 1)
+        slept = []
+        monkeypatch.setattr(rv.time, "sleep", lambda s: slept.append(s))
+
+        seen = []
+
+        def fn(model):
+            seen.append(rv._key_label(rv._active_key_id()))
+            return model
+
+        assert rv.call_gemini(fn, task="analysis", throttle=True) == "gemini-2.5-flash"
+        assert seen == ["gemini1"]
+        assert slept == []
+
+    def test_soft_daily_limit_rotates_keys_proactively_and_allows_overflow(self, multi_env, monkeypatch):
+        cfg = dataclasses.replace(rv.CONFIG, soft_daily_limit=2)
+        monkeypatch.setattr(rv, "CONFIG", cfg)
+
+        picked = []
+
+        def fn(model):
+            picked.append(rv._key_label(rv._active_key_id()))
+            return model
+
+        for _ in range(7):
+            rv.call_gemini(fn, task="analysis", throttle=False)
+
+        # First 2 on key1, next 2 on key2, next 2 on key3, 7th balances back to key1 (all at 2)
+        assert picked[:6] == ["GEMINI_API_KEY", "GEMINI_API_KEY", "gemini1", "gemini1", "gemini2", "gemini2"]
+        assert picked[6] == "GEMINI_API_KEY"
+
+    def test_invalid_key_fails_over_to_next_key(self, multi_env):
+        bad_key = ClientError(403, {"error": {"code": 403, "status": "PERMISSION_DENIED",
+                                              "message": "API key not valid. Please pass a valid API key."}})
+        seen = []
+
+        def fn(model):
+            label = rv._key_label(rv._active_key_id())
+            seen.append(label)
+            if label == "GEMINI_API_KEY":
+                raise bad_key
+            return label
+
+        assert rv.call_gemini(fn, task="analysis", throttle=False) == "gemini1"
+        assert seen == ["GEMINI_API_KEY", "gemini1"]
+        assert len(rv._invalid_keys()) == 1
+
+    def test_search_quota_exhaustion_fails_over_across_keys(self, multi_env, monkeypatch):
+        search_err = ClientError(429, {"error": {
+            "code": 429, "status": "RESOURCE_EXHAUSTED",
+            "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [
+                {"quotaMetric": "generativelanguage.googleapis.com/grounding_search", "quotaId": "SearchPerDay"}
+            ]}],
+        }})
+        from types import SimpleNamespace
+
+        class FakeModels:
+            def generate_content(self, model, contents, config):
+                label = rv._key_label(rv._active_key_id())
+                if label == "GEMINI_API_KEY":
+                    raise search_err
+                chunk = SimpleNamespace(web=SimpleNamespace(title="Example", uri="https://example.com"))
+                meta = SimpleNamespace(web_search_queries=["test query"], grounding_chunks=[chunk])
+                cand = SimpleNamespace(grounding_metadata=meta, finish_reason="STOP")
+                return SimpleNamespace(text='{"items": ["ok"]}', candidates=[cand])
+
+        class Schema(rv.BaseModel):
+            items: list[str]
+
+        monkeypatch.setattr(rv, "get_client", lambda: SimpleNamespace(models=FakeModels()))
+        res, queries, sources, model = rv.generate_with_optional_search(
+            lambda s: "prompt", Schema, task="metadata", label="meta", require_search=True,
+        )
+        assert res.items == ["ok"]
+        assert queries == ["test query"]
+        assert not rv._search_used_up()  # key2 and key3 still have search quota
+
+    def test_uploaded_video_cleans_up_and_reuploads_on_key_failover(self, multi_env, tmp_path):
+        from types import SimpleNamespace
+
+        video = tmp_path / "clip.mp4"
+        video.write_bytes(b"fake")
+        events = []
+
+        def fake_upload(path, notify):
+            label = rv._key_label(rv._active_key_id())
+            events.append(("upload", label))
+            return SimpleNamespace(uri=f"https://files/{label}", mime_type="video/mp4", name=f"files/{label}")
+
+        def fake_client():
+            label = rv._key_label(rv._active_key_id())
+            return SimpleNamespace(files=SimpleNamespace(delete=lambda name: events.append(("delete", label, name))))
+
+        def use_uploaded(uploaded, key_id):
+            label = rv._key_label(key_id)
+            events.append(("use", label, uploaded.uri))
+            if label == "GEMINI_API_KEY":
+                raise rv.QuotaExhaustedError("key1 exhausted")
+            return f"ok:{label}"
+
+        out = rv.run_with_uploaded_video(
+            video, use_uploaded, task="analysis", upload_fn=fake_upload, client_fn=fake_client,
+        )
+        assert out == "ok:gemini1"
+        assert events == [
+            ("upload", "GEMINI_API_KEY"),
+            ("use", "GEMINI_API_KEY", "https://files/GEMINI_API_KEY"),
+            ("delete", "GEMINI_API_KEY", "files/GEMINI_API_KEY"),
+            ("upload", "gemini1"),
+            ("use", "gemini1", "https://files/gemini1"),
+            ("delete", "gemini1", "files/gemini1"),
+        ]
